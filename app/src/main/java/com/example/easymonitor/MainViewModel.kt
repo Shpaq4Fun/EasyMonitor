@@ -1,6 +1,11 @@
 package com.example.easymonitor
 
 import android.app.Application
+import android.content.ContentResolver
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -47,7 +52,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
     private var recordingJob: Job? = null
-    private val recordedSamplesBuffer = mutableListOf<Float>()
+    private val recordedChunks = mutableListOf<FloatArray>()
+    private var recordedSampleCount = 0
     private var runningMaxEnvelopeAmp = 0f
     private val envelopeHistory = mutableListOf<FloatArray>()
     private var previousEnvelopeAverageCount = 0
@@ -115,7 +121,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(recordingState = RecordingState.PROCESSING) }
         viewModelScope.launch {
             val result = withContext(Dispatchers.Default) {
-                performOfflineBatchProcessing(recording.samples, config)
+                val offlineConfig = config.copy(
+                    sampleRate = recording.sampleRate,
+                    executionMode = ExecutionMode.OFFLINE_POST_RECORDING
+                )
+                performOfflineBatchProcessing(recording.samples, offlineConfig)
             }
             _uiState.update { state ->
                 val existingList = state.recordingResults[recordingId] ?: emptyList()
@@ -180,18 +190,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startCapture() {
         if (_uiState.value.recordingState == RecordingState.RECORDING) return
 
-        recordedSamplesBuffer.clear()
+        recordedChunks.clear()
+        recordedSampleCount = 0
         runningMaxEnvelopeAmp = 0f
         envelopeHistory.clear()
         previousEnvelopeAverageCount = 0
         val currentConfig = _uiState.value.config
+        val saveRecording = currentConfig.executionMode == ExecutionMode.OFFLINE_POST_RECORDING
 
         _uiState.update {
             it.copy(
                 recordingState = RecordingState.RECORDING,
                 liveFrame = null,
-                offlineResult = null,
-                offlineResults = emptyList(),
                 recordedDurationSeconds = 0f,
                 errorMessage = null
             )
@@ -200,7 +210,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         recordingJob = viewModelScope.launch {
             audioCaptureManager.startRecording(
                 sampleRate = currentConfig.sampleRate,
-                frameSize = currentConfig.frameSize,
+                frameSize = if (saveRecording) currentConfig.sampleRate / 50 else currentConfig.frameSize,
                 gainMultiplier = currentConfig.gainMultiplier
             ).catch { exception ->
                 _uiState.update {
@@ -213,15 +223,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // Access active config at each iteration dynamically
                 val activeConfig = _uiState.value.config
 
-                // Accumulate samples for potential offline processing
-                for (sample in pcmChunk) {
-                    recordedSamplesBuffer.add(sample)
+                recordedSampleCount += pcmChunk.size
+                if (saveRecording) recordedChunks.add(pcmChunk)
+                val duration = recordedSampleCount.toFloat() / currentConfig.sampleRate
+                if (saveRecording) {
+                    if (duration - _uiState.value.recordedDurationSeconds >= 0.2f) {
+                        _uiState.update { it.copy(recordedDurationSeconds = duration) }
+                    }
+                    return@collect
                 }
 
-                val totalRecordedSamples = recordedSamplesBuffer.size
-                val duration = totalRecordedSamples.toFloat() / activeConfig.sampleRate
-
-                // Compute live metrics and envelope spectrum for real-time visualization on a background thread
+                // Compute the live envelope spectrum on a background thread.
                 val frame = withContext(Dispatchers.Default) {
                     if (activeConfig.executionMode == ExecutionMode.ONLINE_STREAMING &&
                         activeConfig.onlineMethod == OnlineMethod.ENVELOPE_SPECTRUM
@@ -302,43 +314,197 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         recordingJob = null
 
         val currentConfig = _uiState.value.config
-        val samplesArray = recordedSamplesBuffer.toFloatArray()
-
-        if (currentConfig.executionMode == ExecutionMode.OFFLINE_POST_RECORDING && samplesArray.isNotEmpty()) {
-            val newRecording = AudioRecording(
-                sampleRate = currentConfig.sampleRate,
-                samples = samplesArray
-            )
-            _uiState.update { state ->
-                state.copy(
-                    recordings = state.recordings + newRecording,
-                    selectedRecordingId = newRecording.id,
+        if (recordedChunks.isNotEmpty()) {
+            val chunks = recordedChunks.toList()
+            recordedChunks.clear()
+            val sampleCount = recordedSampleCount
+            _uiState.update {
+                it.copy(
                     recordingState = RecordingState.PROCESSING,
-                    offlineResult = null,
-                    offlineResults = emptyList()
+                    recordedDurationSeconds = sampleCount.toFloat() / currentConfig.sampleRate
                 )
             }
-            runAnalysisForSelected(newRecording.id, currentConfig)
+            viewModelScope.launch {
+                val newRecording = withContext(Dispatchers.Default) {
+                    val samples = FloatArray(sampleCount)
+                    var offset = 0
+                    for (chunk in chunks) {
+                        chunk.copyInto(samples, destinationOffset = offset)
+                        offset += chunk.size
+                    }
+                    AudioRecording(sampleRate = currentConfig.sampleRate, samples = samples)
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        recordings = state.recordings + newRecording,
+                        selectedRecordingId = newRecording.id
+                    )
+                }
+                runAnalysisForSelected(newRecording.id, currentConfig)
+            }
         } else {
             _uiState.update { it.copy(recordingState = RecordingState.FINISHED) }
         }
     }
 
     /**
-     * Resets recording state back to IDLE.
+     * Resets recording state back to IDLE, preserving all saved recordings and their results.
      */
     fun resetState() {
         _uiState.update {
             it.copy(
                 recordingState = RecordingState.IDLE,
                 liveFrame = null,
-                offlineResult = null,
-                offlineResults = emptyList(),
-                recordingResults = emptyMap(),
                 recordedDurationSeconds = 0f,
-                errorMessage = null,
-                selectedRecordingId = null
+                errorMessage = null
             )
+        }
+    }
+
+    /**
+     * Loads an audio file from the given URI, decodes it to float PCM samples,
+     * saves it as an AudioRecording, and immediately runs offline analysis.
+     */
+    fun loadAudioFromFile(uri: Uri, contentResolver: ContentResolver) {
+        if (_uiState.value.recordingState == RecordingState.RECORDING ||
+            _uiState.value.recordingState == RecordingState.PROCESSING
+        ) return
+
+        _uiState.update { it.copy(recordingState = RecordingState.PROCESSING, errorMessage = null) }
+
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                decodeAudioFile(uri, contentResolver)
+            }
+            when {
+                result == null -> {
+                    _uiState.update {
+                        it.copy(
+                            recordingState = RecordingState.IDLE,
+                            errorMessage = "Failed to decode audio file. Only WAV/PCM formats and common compressed audio supported."
+                        )
+                    }
+                }
+                result.samples.isEmpty() -> {
+                    _uiState.update {
+                        it.copy(
+                            recordingState = RecordingState.IDLE,
+                            errorMessage = "Audio file appears to be empty."
+                        )
+                    }
+                }
+                else -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            recordings = state.recordings + result,
+                            selectedRecordingId = result.id,
+                            offlineResult = null,
+                            offlineResults = emptyList()
+                        )
+                    }
+                    runAnalysisForSelected(result.id, _uiState.value.config)
+                }
+            }
+        }
+    }
+
+    /**
+     * Decodes audio from a URI using MediaExtractor + MediaCodec into float PCM samples.
+     * Returns null on failure.
+     */
+    private fun decodeAudioFile(uri: Uri, contentResolver: ContentResolver): AudioRecording? {
+        return try {
+            val extractor = MediaExtractor()
+            contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                extractor.setDataSource(pfd.fileDescriptor)
+            } ?: return null
+
+            // Find first audio track
+            var audioTrackIndex = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val trackFormat = extractor.getTrackFormat(i)
+                val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    format = trackFormat
+                    break
+                }
+            }
+            if (audioTrackIndex < 0 || format == null) {
+                extractor.release()
+                return null
+            }
+
+            extractor.selectTrack(audioTrackIndex)
+
+            val mime = format.getString(MediaFormat.KEY_MIME)!!
+            val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            val channelCount = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+
+            val codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(format, null, null, 0)
+            codec.start()
+
+            val pcmSamples = mutableListOf<Float>()
+            val timeoutUs = 10_000L
+            var inputDone = false
+            var outputDone = false
+            val bufferInfo = MediaCodec.BufferInfo()
+
+            while (!outputDone) {
+                // Feed input
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(timeoutUs)
+                    if (inIdx >= 0) {
+                        val inputBuf = codec.getInputBuffer(inIdx)!!
+                        val sampleSize = extractor.readSampleData(inputBuf, 0)
+                        if (sampleSize < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                // Drain output
+                val outIdx = codec.dequeueOutputBuffer(bufferInfo, timeoutUs)
+                if (outIdx >= 0) {
+                    val outputBuf = codec.getOutputBuffer(outIdx)
+                    if (outputBuf != null && bufferInfo.size > 0) {
+                        // Decode as 16-bit PCM (most common output), mix down to mono
+                        val shortBuf = outputBuf.asShortBuffer()
+                        val frameCount = shortBuf.remaining() / channelCount
+                        repeat(frameCount) {
+                            var sum = 0f
+                            repeat(channelCount) { ch ->
+                                sum += shortBuf.get() / 32768.0f
+                            }
+                            pcmSamples.add((sum / channelCount).coerceIn(-1f, 1f))
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                        outputDone = true
+                    }
+                }
+            }
+
+            codec.stop()
+            codec.release()
+            extractor.release()
+
+            if (pcmSamples.isEmpty()) return null
+
+            AudioRecording(
+                sampleRate = sampleRate,
+                samples = pcmSamples.toFloatArray()
+            )
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
         }
     }
 

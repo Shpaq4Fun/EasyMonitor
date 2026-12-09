@@ -7,24 +7,25 @@
 ## 🚀 Key Features
 
 ### 1. 🔴 Online / Live Streaming Mode
-- **Live Envelope Spectrum**: Real-time demodulation via analytic signal computation (Hilbert transform) and real FFT to detect periodic impacts, bearing faults, or cyclic machinery modulation.
-- **Dynamic Spectral Averaging**: Moving-average spectral smoothing with configurable window count ($N$) to suppress random noise.
-- **Automated Peak Tracking**: Real-time peak detection with customizable peak counts ($1-5$), frequency markers, baseline drop lines, and frequency text labels.
-- **Interactive Oscilloscope**: Live zero-crossing PCM waveform rendering at up to 60 FPS.
-- **Configurable Freq Limits**: Custom upper-frequency boundary zoom ($10 - 500\text{ Hz}$).
+
+- **Live envelope spectrum.** A Hilbert transform and real FFT reveal periodic modulation and impacts. The chart updates once per analysis window.
+- **Spectral averaging and peak markers.** The app averages the last three spectra by default and labels up to five peaks. The averaging count, peak count, and displayed frequency range are configurable.
+- Live mode keeps recent display data and tracks elapsed time without saving the session audio.
 
 ### 2. 🔵 Offline / Post-Recording Mode
-Record raw audio into memory buffers and compute comprehensive batch time-frequency representations:
-- **STFT (Short-Time Fourier Transform Spectrogram)**: Standard time-frequency decomposition with Hann windowing and logarithmic dB color scaling.
-- **Reassigned Spectrogram**: Super-resolution time-frequency localization using the Auger-Flandrin method with time- and frequency-derivative STFT operators ($h(t)$, $dh(t)$, $t \cdot h(t)$).
-- **SPWVD (Smoothed Pseudo Wigner-Ville Distribution)**: Quadratic time-frequency distribution with independent time and frequency smoothing windows to eliminate cross-term interference artifacts.
-- **CSC (Cyclic Spectral Coherence)**: High-performance vectorized 3D tensor cyclostationary analysis mapping carrier frequencies ($f$) against cyclic frequencies ($\alpha$).
+
+Record from the microphone or import an audio file. Imported recordings are analyzed at their decoded sample rate.
+
+- **STFT spectrogram.** Uses Hann windowing and logarithmic dB color scaling.
+- **Reassigned spectrogram.** Uses Gaussian analysis windows and the Auger–Flandrin reassignment method to sharpen time-frequency localization. Both spectrograms use NumPy sliding-window views, and the reassigned method reuses one view for all three transforms.
+- **SPWVD (Smoothed Pseudo Wigner–Ville Distribution).** Smooths in time and frequency to reduce cross-term interference. It analyzes up to the first two seconds and downsamples toward the configured target length.
+- **CSC (Cyclic Spectral Coherence).** Maps carrier frequency against cyclic frequency using memory-bounded FFT batches. It analyzes up to the first three seconds and requires at least one full window.
 
 ### 3. 🛠 Recording & Analysis Management
-- Multi-recording history list with timestamp, sample rate, and duration metadata.
-- Re-run analysis on any saved recording across different algorithms and FFT parameter sets.
-- Zoomable & pannable high-resolution (180 DPI) headless Matplotlib heatmaps rendered with customized colormaps (`jet`, `one_minus_jet`).
-- Comprehensive metrics extraction: RMS Energy, Peak Amplitude, Dominant Peak Frequency, and Execution Time ($ms$).
+
+- Keep multiple recordings in memory during the app session and re-run analysis with different methods or settings.
+- Pan and zoom PNG heatmaps rendered by the Python DSP engine. The app decodes them off the UI thread.
+- View recording duration, RMS amplitude, peak amplitude, dominant frequency, and processing time.
 
 ---
 
@@ -47,15 +48,15 @@ Record raw audio into memory buffers and compute comprehensive batch time-freque
         ┌───────────────────────────────┐                      ┌───────────────────────────────┐
         │       Jetpack Compose UI      │                      │     PythonBridge (Chaquopy)   │
         │   - HomeScreen / Canvas       │                      │   - Java-Python JNI interface │
-        │   - Config Drawer & Badges    │                      └───────────────┬───────────────┘
+        │   - Settings & status badges  │                      └───────────────┬───────────────┘
         │   - Interactive Zoomable View │                                      │
         └───────────────────────────────┘                                      ▼
                                                                ┌───────────────────────────────┐
                                                                │         dsp_engine.py         │
-                                                               │  - NumPy & SciPy SIMD Ops     │
+                                                               │  - NumPy signal processing    │
                                                                │  - STFT / Reassigned Spec     │
-                                                               │  - Vectorized CSC & SPWVD     │
-                                                               │  - Agg Headless Plotting      │
+                                                               │  - CSC & SPWVD                │
+                                                               │  - PNG heatmap rendering      │
                                                                └───────────────────────────────┘
 ```
 
@@ -65,52 +66,50 @@ Record raw audio into memory buffers and compute comprehensive batch time-freque
 
 | Parameter | Options / Range | Description |
 | :--- | :--- | :--- |
-| **Sample Rate** | 8 kHz, 16 kHz, 22.05 kHz, 44.1 kHz, 48 kHz | Audio hardware sampling frequency |
-| **Frame Size ($N$)** | 128 to 176,400 samples | STFT / FFT analysis window size |
-| **Hop Size ($H$)** | 64 to 88,200 samples | Frame stride between consecutive windows |
-| **Gain Multiplier** | $0.5\times$ to $5.0\times$ | Digital software pre-amplification factor |
-| **Envelope Max Freq**| $10\text{ Hz}$ to $500\text{ Hz}$ | Display frequency cutoff for live envelope |
-| **CSC $\alpha_{\max}$** | $1\text{ Hz}$ to $500\text{ Hz}$ | Maximum cyclic frequency limit for CSC maps |
-| **Average Count** | $1$ to $50$ frames | Number of frames used in moving average |
-| **Peak Markers** | $1$ to $5$ | Number of strongest peaks labeled live |
+| **Sample Rate** | 8, 16, 22.05, 44.1, or 48 kHz | Microphone sample rate. Defaults to 44.1 kHz. |
+| **Online Window Length** | 0.5, 1, 1.5, or 2 s | Defaults to 0.5 s. The sample count follows the sample rate. |
+| **Offline Window Length** | 128, 256, 512, 1024, or 2048 samples | Defaults to 512 samples. |
+| **Offline Hop Size** | 64, 128, 256, 512, or 1024 samples, subject to the selected window length | Selecting a window resets the hop to half its length. The hop controls the frame stride for STFT, reassigned spectrograms, and CSC. |
+| **Microphone Gain** | 0.5× to 5× | Software amplification applied during capture. |
+| **Envelope Frequency Limit** | 10 Hz or higher | Live display cutoff. Defaults to 300 Hz. |
+| **Envelope Average Count** | 1 frame or more | Defaults to 3 frames, spanning 1.5–6 seconds at the available window lengths. |
+| **Peak Markers** | 1 to 5 | Number of strongest peaks to label. Defaults to 3. |
+| **CSC Alpha Max** | 1 Hz or higher | Upper cyclic frequency to analyze. Defaults to 150 Hz. |
+| **SPWVD Target Length** | 1 sample or more | Target sample count after downsampling. Defaults to 5,000. |
 
 ---
 
 ## 📦 Tech Stack & Dependencies
 
-- **Platform**: Android (Min SDK 28 / Target SDK 37)
-- **Language**: Kotlin 2.0+ & Python 3.10
-- **UI Framework**: Jetpack Compose (BOM 2024.09.00), Material Design 3
-- **Python-Android Bridge**: [Chaquopy 16.0.0](https://chaquo.com/chaquopy/)
-- **Embedded Python Packages**:
-  - `numpy`
-  - `scipy`
-  - `matplotlib`
+- Android API 28 minimum, with compile and target SDK 37. The APK includes native Python libraries for `arm64-v8a`.
+- Kotlin and Jetpack Compose Material 3. Versions are defined in [the Gradle version catalog](gradle/libs.versions.toml).
+- [Chaquopy](https://chaquo.com/chaquopy/) embeds Python 3.12 and packages `numpy<2.0.0`.
 
 ---
 
 ## 🔧 Building & Setup
 
 ### Prerequisites
-- **Android Studio Ladybug (or newer)**
-- **JDK 17** (or standard Android Studio JDK)
-- Android device or emulator running **Android 9.0 (API 28)** or higher
+
+- Android Studio with Android SDK Platform 37 installed.
+- JDK 25 for the [Gradle daemon](gradle/gradle-daemon-jvm.properties).
+- Python 3.12 on the build machine. If Chaquopy cannot find it on `PATH`, add `chaquopy.buildPython=/absolute/path/to/python3.12` to the project's `local.properties`. With uv, get the path using `uv python find 3.12`.
+- An Android 9.0 (API 28) or newer device or emulator that supports `arm64-v8a`. Enable microphone input for capture.
 
 ### Build Instructions
-1. Clone the repository:
+
+1. Clone the repository and open it in Android Studio.
+
    ```bash
-   git clone https://github.com/YourUsername/EasyMonitor.git
+   git clone https://github.com/Shpaq4Fun/EasyMonitor.git
    cd EasyMonitor
    ```
-2. Open the project in **Android Studio**.
-3. Allow Gradle to sync and download Chaquopy dependencies and Python wheels.
-4. Connect an Android device (or launch an emulator) with microphone support enabled.
-5. Click **Run** (`Shift + F10`) or assemble the APK via terminal:
+
+2. Sync Gradle to download the Android and Python dependencies.
+3. Select a device and click **Run** in Android Studio, or assemble the debug APK on Linux or macOS with:
+
    ```bash
-   ./gradlew assembleDebug
+   bash gradlew :app:assembleDebug
    ```
 
----
-
-## 📄 License
-This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+   The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.

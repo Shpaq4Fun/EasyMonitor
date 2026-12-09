@@ -40,6 +40,15 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // Audio file picker launcher
+            val audioFileLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                if (uri != null) {
+                    viewModel.loadAudioFromFile(uri, contentResolver)
+                }
+            }
+
             EasyMonitorTheme {
                 HomeScreen(
                     uiState = uiState,
@@ -61,7 +70,10 @@ class MainActivity : ComponentActivity() {
                     onSelectRecording = viewModel::selectRecording,
                     onDeleteRecording = viewModel::deleteRecording,
                     onSelectOfflineMethod = viewModel::selectOfflineMethod,
-                    onRunOfflineAnalysis = viewModel::runOfflineAnalysis
+                    onRunOfflineAnalysis = viewModel::runOfflineAnalysis,
+                    onLoadAudioFile = {
+                        audioFileLauncher.launch(arrayOf("audio/*"))
+                    }
                 )
             }
         }

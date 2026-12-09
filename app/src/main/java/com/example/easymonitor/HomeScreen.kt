@@ -38,6 +38,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Mic
@@ -74,6 +75,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,6 +90,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -101,7 +105,8 @@ fun HomeScreen(
     onSelectRecording: (String) -> Unit,
     onDeleteRecording: (String) -> Unit,
     onSelectOfflineMethod: (OfflineMethod) -> Unit,
-    onRunOfflineAnalysis: () -> Unit
+    onRunOfflineAnalysis: () -> Unit,
+    onLoadAudioFile: () -> Unit
 ) {
     var showSettings by remember { mutableStateOf(value = false) }
 
@@ -176,7 +181,8 @@ fun HomeScreen(
                 onRequestPermission = onRequestPermission,
                 onStartCapture = onStartCapture,
                 onStopCapture = onStopCapture,
-                onResetState = onResetState
+                onResetState = onResetState,
+                onLoadAudioFile = onLoadAudioFile
             )
 
             // Visualization Display Container based on Execution Mode & State
@@ -403,6 +409,14 @@ private fun ConfigurationPanel(
                 }
 
                 // Frame Size Dropdown
+                val windowOptions = if (config.isOffline) {
+                    SignalProcConfig.SUPPORTED_OFFLINE_WINDOW_SIZES
+                } else {
+                    SignalProcConfig.SUPPORTED_WINDOW_DURATIONS_MS
+                }
+                fun windowLabel(value: Int): String =
+                    if (config.isOffline) "$value samples" else "${value / 1000.0} s"
+
                 var frameSizeExpanded by remember { mutableStateOf(false) }
                 ExposedDropdownMenuBox(
                     expanded = frameSizeExpanded,
@@ -410,10 +424,10 @@ private fun ConfigurationPanel(
                     modifier = Modifier.weight(1f)
                 ) {
                     OutlinedTextField(
-                        value = "${config.frameSize} samples",
+                        value = windowLabel(if (config.isOffline) config.offlineWindowSize else config.windowDurationMs),
                         onValueChange = {},
                         readOnly = true,
-                        label = { Text("Frame Size (N)") },
+                        label = { Text("Window Length") },
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = frameSizeExpanded) },
                         modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable),
                         enabled = !isRecording
@@ -422,12 +436,16 @@ private fun ConfigurationPanel(
                         expanded = frameSizeExpanded,
                         onDismissRequest = { frameSizeExpanded = false }
                     ) {
-                        SignalProcConfig.SUPPORTED_FRAME_SIZES.forEach { size ->
+                        windowOptions.forEach { window ->
                             DropdownMenuItem(
-                                text = { Text("$size samples") },
+                                text = { Text(windowLabel(window)) },
                                 onClick = {
-                                    val newHop = if (config.hopSize >= size) size / 2 else config.hopSize
-                                    onUpdateConfig(config.copy(frameSize = size, hopSize = newHop))
+                                    val updatedConfig = if (config.isOffline) {
+                                        config.copy(offlineWindowSize = window, offlineCustomHopSize = null)
+                                    } else {
+                                        config.copy(windowDurationMs = window, customHopSize = null)
+                                    }
+                                    onUpdateConfig(updatedConfig)
                                     frameSizeExpanded = false
                                 }
                             )
@@ -461,11 +479,29 @@ private fun ConfigurationPanel(
                         expanded = hopSizeExpanded,
                         onDismissRequest = { hopSizeExpanded = false }
                     ) {
-                        SignalProcConfig.SUPPORTED_HOP_SIZES.filter { it < config.frameSize }.forEach { hop ->
+                        DropdownMenuItem(
+                            text = { Text("50% overlap (default)") },
+                            onClick = {
+                                onUpdateConfig(
+                                    if (config.isOffline) config.copy(offlineCustomHopSize = null)
+                                    else config.copy(customHopSize = null)
+                                )
+                                hopSizeExpanded = false
+                            }
+                        )
+                        val hopOptions = if (config.isOffline) {
+                            SignalProcConfig.SUPPORTED_OFFLINE_HOP_SIZES
+                        } else {
+                            SignalProcConfig.SUPPORTED_HOP_SIZES
+                        }
+                        hopOptions.filter { it < config.frameSize }.forEach { hop ->
                             DropdownMenuItem(
                                 text = { Text("$hop samples") },
                                 onClick = {
-                                    onUpdateConfig(config.copy(hopSize = hop))
+                                    onUpdateConfig(
+                                        if (config.isOffline) config.copy(offlineCustomHopSize = hop)
+                                        else config.copy(customHopSize = hop)
+                                    )
                                     hopSizeExpanded = false
                                 }
                             )
@@ -561,7 +597,8 @@ private fun RecordingControlsSection(
     onRequestPermission: () -> Unit,
     onStartCapture: () -> Unit,
     onStopCapture: () -> Unit,
-    onResetState: () -> Unit
+    onResetState: () -> Unit,
+    onLoadAudioFile: () -> Unit
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -577,21 +614,43 @@ private fun RecordingControlsSection(
         ) {
             when (uiState.recordingState) {
                 RecordingState.IDLE -> {
-                    Button(
-                        onClick = {
-                            if (uiState.permissionGranted) onStartCapture() else onRequestPermission()
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                        shape = CircleShape,
-                        modifier = Modifier.size(80.dp)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(
-                                imageVector = Icons.Default.Mic,
-                                contentDescription = "Start Recording",
-                                modifier = Modifier.size(36.dp)
-                            )
-                            Text("REC", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Button(
+                            onClick = {
+                                if (uiState.permissionGranted) onStartCapture() else onRequestPermission()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                            shape = CircleShape,
+                            modifier = Modifier.size(80.dp)
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(
+                                    imageVector = Icons.Default.Mic,
+                                    contentDescription = "Start Recording",
+                                    modifier = Modifier.size(36.dp)
+                                )
+                                Text("REC", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        if (uiState.config.executionMode == ExecutionMode.OFFLINE_POST_RECORDING) {
+                            OutlinedButton(
+                                onClick = onLoadAudioFile,
+                                modifier = Modifier.height(80.dp)
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(
+                                        imageVector = Icons.Default.AudioFile,
+                                        contentDescription = "Load Audio File",
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text("Load File", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
                     Text(
@@ -1165,13 +1224,13 @@ private fun ZoomablePlotCard(
 ) {
     var showFullscreen by remember { mutableStateOf(false) }
 
-    val bitmap = remember(imageBytes) {
-        try {
+    val decodedBitmap = produceState<android.graphics.Bitmap?>(null, imageBytes) {
+        value = null
+        value = withContext(Dispatchers.Default) {
             android.graphics.BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
-        } catch (e: Exception) {
-            null
         }
     }
+    val bitmap = decodedBitmap.value
 
     if (bitmap != null) {
         Column(modifier = Modifier.fillMaxWidth()) {

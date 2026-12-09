@@ -61,8 +61,8 @@ enum class RecordingState {
  */
 data class SignalProcConfig(
     val sampleRate: Int = 44100,
-    val frameSize: Int = 1024,
-    val hopSize: Int = 512,
+    val windowDurationMs: Int = 500,
+    val customHopSize: Int? = null,
     val offlineMethod: OfflineMethod = OfflineMethod.STFT,
     val onlineMethod: OnlineMethod = OnlineMethod.ENVELOPE_SPECTRUM,
     val executionMode: ExecutionMode = ExecutionMode.ONLINE_STREAMING,
@@ -70,16 +70,28 @@ data class SignalProcConfig(
     val maxFrequencyLimit: Int = 300,
     val cscAlphaMax: Int = 150,
     val spwvdTargetLen: Int = 5000,
-    val envelopeAverageCount: Int = 10,
-    val envelopePeakCount: Int = 3
+    val envelopeAverageCount: Int = 3,
+    val envelopePeakCount: Int = 3,
+    val offlineWindowSize: Int = 512,
+    val offlineCustomHopSize: Int? = null
 ) {
+    val isOffline: Boolean get() = executionMode == ExecutionMode.OFFLINE_POST_RECORDING
+    val frameSize: Int get() = if (isOffline) offlineWindowSize else sampleRate * windowDurationMs / 1000
+    val hopSize: Int
+        get() {
+            val override = if (isOffline) offlineCustomHopSize else customHopSize
+            return override?.takeIf { it in 1 until frameSize } ?: frameSize / 2
+        }
+
     val overlapPercentage: Int
         get() = if (frameSize > 0) (((frameSize - hopSize).toFloat() / frameSize) * 100).toInt().coerceIn(0, 99) else 0
 
     companion object {
         val SUPPORTED_SAMPLE_RATES = listOf(8000, 16000, 22050, 44100, 48000)
-        val SUPPORTED_FRAME_SIZES = listOf(128, 256, 512, 1024, 2048, 4096, 8192, 16384, 44100, 88200, 176400)
+        val SUPPORTED_WINDOW_DURATIONS_MS = listOf(500, 1000, 1500, 2000)
         val SUPPORTED_HOP_SIZES = listOf(64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 22050, 44100, 88200)
+        val SUPPORTED_OFFLINE_WINDOW_SIZES = listOf(128, 256, 512, 1024, 2048)
+        val SUPPORTED_OFFLINE_HOP_SIZES = SUPPORTED_OFFLINE_WINDOW_SIZES.map { it / 2 }
     }
 }
 

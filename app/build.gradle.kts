@@ -1,3 +1,6 @@
+import java.nio.file.Files
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -18,16 +21,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64", "armeabi-v7a", "x86")
-        }
-    }
-
-    splits {
-        abi {
-            isEnable = true
-            reset()
-            include("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
-            isUniversalApk = true
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -67,13 +61,18 @@ android {
     }
 }
 
+val pythonBuildPath = providers.gradleProperty("chaquopy.buildPython").orNull
+    ?: providers.fileContents(rootProject.layout.projectDirectory.file("local.properties")).asText.orNull
+        ?.let { contents ->
+            Properties().apply { load(contents.reader()) }.getProperty("chaquopy.buildPython")
+        }
+
 extensions.configure<com.chaquo.python.ChaquopyExtension>("chaquopy") {
     defaultConfig {
-        version = "3.10"
+        version = "3.12"
+        pythonBuildPath?.let { buildPython(it) }
         pip {
             install("numpy<2.0.0")
-            install("scipy<1.14.0")
-            install("matplotlib")
         }
     }
 }
@@ -102,21 +101,33 @@ dependencies {
 
 tasks.register("deleteDesktopIni") {
     doLast {
-        val resDir = file("src/main/res")
-        if (resDir.exists()) {
-            resDir.walkBottomUp().forEach { file ->
-                if (file.name.equals("desktop.ini", ignoreCase = true)) {
-                    file.delete()
+        val root = projectDir
+        if (root.exists()) {
+            root.walkBottomUp().forEach { file ->
+                if (file.isFile && file.name.equals("desktop.ini", ignoreCase = true)) {
+                    try {
+                        file.setWritable(true)
+                        val path = file.toPath()
+                        try { Files.setAttribute(path, "dos:readonly", false) } catch (_: Throwable) {}
+                        try { Files.setAttribute(path, "dos:hidden", false) } catch (_: Throwable) {}
+                        try { Files.setAttribute(path, "dos:system", false) } catch (_: Throwable) {}
+                        Files.deleteIfExists(path)
+                    } catch (_: Throwable) {
+                        file.delete()
+                    }
                 }
             }
         }
     }
 }
 
-tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Resources") }.configureEach {
+tasks.matching {
+    it.name == "preBuild" ||
+    it.name == "clean" ||
+    (it.name.startsWith("merge") && it.name.endsWith("Resources")) ||
+    (it.name.startsWith("package") && it.name.endsWith("Resources")) ||
+    it.name.contains("Python", ignoreCase = true)
+}.configureEach {
     dependsOn("deleteDesktopIni")
 }
 
-tasks.matching { it.name.startsWith("package") && it.name.endsWith("Resources") }.configureEach {
-    dependsOn("deleteDesktopIni")
-}
